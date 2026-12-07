@@ -110,6 +110,18 @@ pub struct RenderParams {
     pub clip_min: [f32; 3],
     pub clip_max: [f32; 3],
     pub bg: [f32; 3],
+    /// The voxels to color: the segment selected on the histogram.
+    pub segment: Option<SegmentParams>,
+}
+
+/// A segment: the voxels with a value in `lo … hi`.
+#[derive(Clone, Copy)]
+pub struct SegmentParams {
+    pub lo: f32,
+    pub hi: f32,
+    pub color: [f32; 3],
+    /// Draw the segment alone, without the rest of the volume.
+    pub only: bool,
 }
 
 impl Default for RenderParams {
@@ -128,6 +140,7 @@ impl Default for RenderParams {
             clip_min: [0.0, 0.0, 0.0],
             clip_max: [1.0, 1.0, 1.0],
             bg: [0.08, 0.08, 0.09],
+            segment: None,
         }
     }
 }
@@ -345,6 +358,16 @@ impl GlObjects {
                 p.clip_max[2],
             );
             gl.uniform_3_f32(loc("u_bg").as_ref(), p.bg[0], p.bg[1], p.bg[2]);
+            // 0: no segment, 1: over the volume, 2: alone.
+            let seg = p.segment.unwrap_or(SegmentParams { lo: 0.0, hi: 0.0, color: [0.0; 3], only: false });
+            let seg_mode = match p.segment {
+                None => 0,
+                Some(s) if s.only => 2,
+                Some(_) => 1,
+            };
+            gl.uniform_1_i32(loc("u_seg").as_ref(), seg_mode);
+            gl.uniform_2_f32(loc("u_seg_range").as_ref(), seg.lo, seg.hi);
+            gl.uniform_3_f32(loc("u_seg_color").as_ref(), seg.color[0], seg.color[1], seg.color[2]);
 
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -393,12 +416,45 @@ uniform float u_density;
 uniform vec3  u_clip_min;
 uniform vec3  u_clip_max;
 uniform vec3  u_bg;
+uniform int   u_seg;       // 0 = no segment, 1 = over the volume, 2 = alone
+uniform vec2  u_seg_range; // values of the segment (both ends included)
+uniform vec3  u_seg_color;
 
 float sample_norm(vec3 p) {
     vec3 tc = p / (2.0 * u_half) + 0.5;
     float v = texture(u_volume, vec3(tc.x, 1.0 - tc.y, tc.z)).r;
     if (isnan(v)) v = u_wmin;
     return clamp((v - u_wmin) / max(u_wmax - u_wmin, 1e-30), 0.0, 1.0);
+}
+
+// Whether the voxel at p is in the segment.
+float in_segment(vec3 p) {
+    vec3 tc = p / (2.0 * u_half) + 0.5;
+    float v = texture(u_volume, vec3(tc.x, 1.0 - tc.y, tc.z)).r;
+    return (!isnan(v) && v >= u_seg_range.x && v <= u_seg_range.y) ? 1.0 : 0.0;
+}
+
+// The segment over `base`: the more of it the ray crosses, the more opaque;
+// the further its first voxel, the darker — which gives it its relief.
+vec3 with_segment(vec3 base, vec3 ro, vec3 rd, float tn, float tf) {
+    float dt = (tf - tn) / float(u_steps);
+    float t = tn + 0.5 * dt;
+    float crossed = 0.0;
+    float first = -1.0;
+    for (int i = 0; i < u_steps; i++) {
+        if (in_segment(ro + rd * t) > 0.5) {
+            crossed += dt;
+            if (first < 0.0) first = t;
+        }
+        t += dt;
+    }
+    if (first < 0.0) return base;
+    // Alone, the segment is opaque as soon as it is a few voxels thick; over
+    // the volume it stays translucent, for the volume to show through.
+    float alpha = 1.0 - exp(-crossed * (u_seg == 2 ? 40.0 : 5.0));
+    float depth = clamp((first - tn) / max(tf - tn, 1e-6), 0.0, 1.0);
+    vec3 color = u_seg_color * (1.0 - 0.6 * depth);
+    return mix(base, color, alpha);
 }
 
 void main() {
@@ -423,6 +479,11 @@ void main() {
     float tf = min(min(tbg.x, tbg.y), tbg.z);
     if (tf <= tn) {
         frag_color = vec4(u_bg, 1.0);
+        return;
+    }
+
+    if (u_seg == 2) {
+        frag_color = vec4(with_segment(u_bg, ro, rd, tn, tf), 1.0);
         return;
     }
 
@@ -457,6 +518,9 @@ void main() {
         }
         float m = clamp(s / float(u_steps) * u_density * 0.25, 0.0, 1.0);
         frag_color = vec4(texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
+    }
+    if (u_seg == 1) {
+        frag_color = vec4(with_segment(frag_color.rgb, ro, rd, tn, tf), 1.0);
     }
 }
 "#;
