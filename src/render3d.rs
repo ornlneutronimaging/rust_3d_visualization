@@ -113,6 +113,11 @@ pub struct RenderParams {
     /// The segment selected on the histogram: only the voxels with a value
     /// in this range (both ends included) are drawn.
     pub segment: Option<(f32, f32)>,
+    /// The three slice planes (sagittal x, coronal y, axial z) drawn over
+    /// the rendering, as positions in the volume box; `None` = not drawn.
+    pub planes: Option<[f32; 3]>,
+    /// Size of a screen point in view units, for the outlines of the planes.
+    pub px: f32,
 }
 
 impl Default for RenderParams {
@@ -132,6 +137,8 @@ impl Default for RenderParams {
             clip_max: [1.0, 1.0, 1.0],
             bg: [0.08, 0.08, 0.09],
             segment: None,
+            planes: None,
+            px: 0.002,
         }
     }
 }
@@ -352,6 +359,10 @@ impl GlObjects {
             let (seg_lo, seg_hi) = p.segment.unwrap_or((0.0, 0.0));
             gl.uniform_1_i32(loc("u_seg").as_ref(), p.segment.is_some() as i32);
             gl.uniform_2_f32(loc("u_seg_range").as_ref(), seg_lo, seg_hi);
+            let pl = p.planes.unwrap_or([0.0; 3]);
+            gl.uniform_1_i32(loc("u_planes").as_ref(), p.planes.is_some() as i32);
+            gl.uniform_3_f32(loc("u_plane_pos").as_ref(), pl[0], pl[1], pl[2]);
+            gl.uniform_1_f32(loc("u_px").as_ref(), p.px.max(1e-6));
 
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -402,6 +413,9 @@ uniform vec3  u_clip_max;
 uniform vec3  u_bg;
 uniform int   u_seg;       // 1 = only the voxels of the segment are drawn
 uniform vec2  u_seg_range; // values of the segment (both ends included)
+uniform int   u_planes;    // 1 = the three slice planes are drawn
+uniform vec3  u_plane_pos; // their positions in the volume box (x, y, z)
+uniform float u_px;        // size of a screen point in view units
 
 // The value at p, normalized to the display range — or -1 for a voxel that
 // a segmentation hides (its value is outside the range selected).
@@ -413,12 +427,8 @@ float sample_norm(vec3 p) {
     return clamp((v - u_wmin) / max(u_wmax - u_wmin, 1e-30), 0.0, 1.0);
 }
 
-void main() {
-    // Orthographic camera looking down -z in view space, square pixels.
-    vec2 view_xy = v_ndc * vec2(u_aspect, 1.0);
-    vec3 ro = u_rot * vec3(view_xy / u_zoom + u_pan, 2.0);
-    vec3 rd = normalize(u_rot * vec3(0.0, 0.0, -1.0));
-
+// The volume rendering along the ray.
+vec3 render(vec3 ro, vec3 rd) {
     vec3 bmin = mix(-u_half, u_half, u_clip_min);
     vec3 bmax = mix(-u_half, u_half, u_clip_max);
 
@@ -434,8 +444,7 @@ void main() {
     float tn = max(max(tsm.x, tsm.y), tsm.z);
     float tf = min(min(tbg.x, tbg.y), tbg.z);
     if (tf <= tn) {
-        frag_color = vec4(u_bg, 1.0);
-        return;
+        return u_bg;
     }
 
     float dt = (tf - tn) / float(u_steps);
@@ -449,7 +458,7 @@ void main() {
             m = max(m, sample_norm(ro + rd * t));
             t += dt;
         }
-        frag_color = vec4(m < 0.0 ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
+        return m < 0.0 ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb;
     } else if (u_mode == 1) {
         vec3 acc = vec3(0.0);
         float aacc = 0.0;
@@ -466,7 +475,7 @@ void main() {
             aacc += (1.0 - aacc) * a;
             if (aacc > 0.995) break;
         }
-        frag_color = vec4(acc + (1.0 - aacc) * u_bg, 1.0);
+        return acc + (1.0 - aacc) * u_bg;
     } else {
         float s = 0.0;
         bool any = false;
@@ -479,7 +488,55 @@ void main() {
             t += dt;
         }
         float m = clamp(s / float(u_steps) * u_density * 0.25, 0.0, 1.0);
-        frag_color = vec4((u_seg == 1 && !any) ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
+        return (u_seg == 1 && !any) ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb;
     }
+}
+
+// The slice planes over the rendering: a translucent sheet per plane, in the
+// color of its slice view (sagittal x red, coronal y green, axial z blue),
+// with an outline and a line where another plane crosses it.
+vec3 slice_planes(vec3 col, vec3 ro, vec3 rd) {
+    const vec3 PC[3] = vec3[3](
+        vec3(0.90, 0.31, 0.31), vec3(0.35, 0.78, 0.35), vec3(0.35, 0.55, 0.94));
+    float ts[3];
+    vec4 cs[3];
+    for (int a = 0; a < 3; a++) {
+        ts[a] = -1e30;
+        cs[a] = vec4(0.0);
+        if (abs(rd[a]) < 1e-5) continue;
+        float t = (u_plane_pos[a] - ro[a]) / rd[a];
+        vec3 p = ro + rd * t;
+        int b = (a + 1) % 3;
+        int c = (a + 2) % 3;
+        // Distance to the border of the sheet (the full box), > 0 inside.
+        float e = min(u_half[b] - abs(p[b]), u_half[c] - abs(p[c]));
+        if (e < 0.0) continue;
+        float l = min(abs(p[b] - u_plane_pos[b]), abs(p[c] - u_plane_pos[c]));
+        ts[a] = t;
+        if (e < 2.0 * u_px) cs[a] = vec4(PC[a], 0.95);
+        else if (l < 0.75 * u_px) cs[a] = vec4(mix(PC[a], vec3(1.0), 0.6), 0.8);
+        else cs[a] = vec4(PC[a], 0.16);
+    }
+    // Blend back to front: the farthest sheet (largest t) first.
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2 - i; j++) {
+            if (ts[j] < ts[j + 1]) {
+                float tt = ts[j]; ts[j] = ts[j + 1]; ts[j + 1] = tt;
+                vec4 cc = cs[j]; cs[j] = cs[j + 1]; cs[j + 1] = cc;
+            }
+        }
+    }
+    for (int i = 0; i < 3; i++) col = mix(col, cs[i].rgb, cs[i].a);
+    return col;
+}
+
+void main() {
+    // Orthographic camera looking down -z in view space, square pixels.
+    vec2 view_xy = v_ndc * vec2(u_aspect, 1.0);
+    vec3 ro = u_rot * vec3(view_xy / u_zoom + u_pan, 2.0);
+    vec3 rd = normalize(u_rot * vec3(0.0, 0.0, -1.0));
+    vec3 col = render(ro, rd);
+    if (u_planes == 1) col = slice_planes(col, ro, rd);
+    frag_color = vec4(col, 1.0);
 }
 "#;

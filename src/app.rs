@@ -26,6 +26,15 @@ enum Tab {
 /// Axial = fixed z, Coronal = fixed y, Sagittal = fixed x.
 const SLICE_NAMES: [&str; 3] = ["Axial (Z)", "Coronal (Y)", "Sagittal (X)"];
 
+/// Color of each slice view — its title, its frame, its line in the other
+/// two views and its plane in the 3-D view (the colors of the axes: Z blue,
+/// Y green, X red; the same as in the shader).
+const PLANE_COLORS: [Color32; 3] = [
+    Color32::from_rgb(90, 140, 240),
+    Color32::from_rgb(90, 200, 90),
+    Color32::from_rgb(230, 80, 80),
+];
+
 enum LoadMsg {
     Progress(usize, usize),
     Done(Result<Volume>),
@@ -86,6 +95,11 @@ pub struct ViewerApp {
     /// The segment the slice textures were built with.
     slice_seg: Option<segment::Selection>,
     slice_readout: [String; 3],
+    /// Slices tab: the 3-D view next to the three slices.
+    show_locator: bool,
+    /// The planes of the three slices in the 3-D view of the Slices tab,
+    /// and their lines in the slice views.
+    show_planes: bool,
 
     // 3-D view.
     renderer: Arc<Mutex<RendererState>>,
@@ -137,6 +151,8 @@ impl ViewerApp {
             slice_key: [None; 3],
             slice_seg: None,
             slice_readout: std::array::from_fn(|_| String::new()),
+            show_locator: true,
+            show_planes: true,
             renderer: RendererState::new(),
             rot: initial_rotation(),
             zoom: 1.5,
@@ -821,6 +837,22 @@ impl ViewerApp {
         }
     }
 
+    /// The option showing where the three slices are: their planes in the
+    /// 3-D view of the Slices tab and their lines in the slice views.
+    fn planes_checkbox(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.show_planes, "Show slice planes")
+            .on_hover_text(
+                "Where the three slices of the Slices tab are in the volume: a plane per slice \
+                 in the 3-D view next to them (axial Z blue, coronal Y green, sagittal X red) and, in each \
+                 slice, the lines of the other two",
+            )
+            .changed()
+        {
+            logger::log(format!("Slice planes: {}", if self.show_planes { "shown" } else { "hidden" }));
+        }
+    }
+
     // ----- colorscale -------------------------------------------------------
 
     /// The colorscale right of the views, shared by the 3-D rendering and
@@ -866,9 +898,15 @@ impl ViewerApp {
     // ----- 3-D tab ----------------------------------------------------------
 
     fn ui_3d(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        self.ui_3d_rect(ui, rect, true);
+    }
+
+    /// The interactive 3-D view in `rect`: the whole 3-D tab, or the
+    /// locator of the Slices tab (`hints` off: no line of mouse hints).
+    fn ui_3d_rect(&mut self, ui: &mut egui::Ui, rect: egui::Rect, hints: bool) {
         let Some(vol) = self.volume.clone() else { return };
 
-        let rect = ui.available_rect_before_wrap();
         if rect.width() < 10.0 || rect.height() < 10.0 {
             return;
         }
@@ -895,11 +933,21 @@ impl ViewerApp {
         if response.hovered() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             self.zoom = (self.zoom * (scroll * 0.002).exp() * pinch).clamp(0.05, 200.0);
+            // The scroll zooms: it must not also scroll the Slices tab.
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
 
         // Push the parameters for the paint callback.
         let (nx, ny, nz) = (vol.nx() as f32, vol.ny() as f32, vol.nz() as f32);
         let m = nx.max(ny).max(nz);
+        let half = [0.5 * nx / m, 0.5 * ny / m, 0.5 * nz / m];
+        // The slice planes, at the center of their voxel; box +y is image
+        // row 0 upwards. Only next to the slices: the 3-D tab shows the
+        // volume alone.
+        let planes = (self.show_planes && !hints).then(|| {
+            let f = |view: usize, n: f32| 2.0 * (self.slice_ix[view] as f32 + 0.5) / n - 1.0;
+            [half[0] * f(2, nx), -half[1] * f(1, ny), half[2] * f(0, nz)]
+        });
         {
             let mut r = self.renderer.lock().unwrap();
             r.params = render3d::RenderParams {
@@ -907,7 +955,7 @@ impl ViewerApp {
                 zoom: self.zoom,
                 pan: self.pan,
                 aspect: rect.width() / rect.height(),
-                half: [0.5 * nx / m, 0.5 * ny / m, 0.5 * nz / m],
+                half,
                 wmin: self.wmin,
                 wmax: self.wmax,
                 mode: self.mode,
@@ -916,6 +964,8 @@ impl ViewerApp {
                 clip_min: self.clip_min,
                 clip_max: self.clip_max,
                 segment: self.segment.selection().map(|s| (s.lo, s.hi)),
+                planes,
+                px: 2.0 / (rect.height() * self.zoom),
                 ..Default::default()
             };
         }
@@ -924,11 +974,11 @@ impl ViewerApp {
         let callback = egui_glow_callback(rect, shared);
         ui.painter().add(callback);
 
-        self.draw_overlays(ui, rect);
+        self.draw_overlays(ui, rect, hints);
     }
 
-    fn draw_overlays(&self, ui: &egui::Ui, rect: egui::Rect) {
-        let painter = ui.painter();
+    fn draw_overlays(&self, ui: &egui::Ui, rect: egui::Rect, hints: bool) {
+        let painter = ui.painter_at(rect);
 
         if let Some(err) = &self.renderer.lock().unwrap().error {
             painter.text(
@@ -971,6 +1021,9 @@ impl ViewerApp {
             );
         }
 
+        if !hints {
+            return;
+        }
         painter.text(
             rect.left_top() + egui::vec2(8.0, 6.0),
             egui::Align2::LEFT_TOP,
@@ -990,6 +1043,16 @@ impl ViewerApp {
         // before entering the scroll area — inside it the available height is
         // unbounded — and the minimum image height below is what makes the
         // scroll bar appear.
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.show_locator, "3-D view")
+                .on_hover_text("Keep the 3-D view next to the slices, to see where they are in the volume")
+                .changed()
+            {
+                logger::log(format!("Slices tab, 3-D view: {}", if self.show_locator { "shown" } else { "hidden" }));
+            }
+            self.planes_checkbox(ui);
+        });
         let panel_h = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("slices_scroll")
@@ -998,7 +1061,6 @@ impl ViewerApp {
     }
 
     fn ui_slices_content(&mut self, ui: &mut egui::Ui, vol: &Arc<Volume>, panel_h: f32) {
-        let n_per_view = [vol.nz(), vol.ny(), vol.nx()];
         let lut = self.cmap.lut();
         // The segment is part of the slice images: rebuild them with it.
         let seg = self.segment.selection();
@@ -1007,78 +1069,146 @@ impl ViewerApp {
             self.slice_key = [None; 3];
         }
 
-        ui.columns(3, |cols| {
-            for view in 0..3 {
-                let ui = &mut cols[view];
-                ui.vertical_centered(|ui| {
-                    ui.strong(SLICE_NAMES[view]);
-                });
-
-                let n = n_per_view[view].max(1);
-                self.slice_ix[view] = self.slice_ix[view].min(n - 1);
-                ui.add(
-                    egui::Slider::new(&mut self.slice_ix[view], 0..=n - 1)
-                        .text(format!("/ {}", n - 1)),
-                );
-
-                // Rebuild the texture if the slice, window or colormap changed.
-                let key = (
-                    self.slice_ix[view],
-                    self.wmin.to_bits(),
-                    self.wmax.to_bits(),
-                    self.cmap as u8,
-                );
-                if self.slice_key[view] != Some(key) {
-                    let image = slice_color_image(&vol, view, self.slice_ix[view], &lut, self.wmin, self.wmax, seg);
-                    self.slice_tex[view] = Some(ui.ctx().load_texture(
-                        format!("slice_{view}"),
-                        image,
-                        TextureOptions::NEAREST,
-                    ));
-                    self.slice_key[view] = Some(key);
+        if !self.show_locator {
+            ui.columns(3, |cols| {
+                for (view, ui) in cols.iter_mut().enumerate() {
+                    self.ui_slice_view(ui, vol, view, panel_h, &lut, seg);
                 }
+            });
+            return;
+        }
 
-                if let Some(tex) = &self.slice_tex[view] {
-                    let img_size = tex.size_vec2();
-                    // 30.0 keeps room for the readout line under the image.
-                    let avail = egui::vec2(
-                        ui.available_width(),
-                        (panel_h - ui.min_rect().height() - ui.spacing().item_spacing.y - 30.0)
-                            .max(120.0),
-                    );
-                    let scale = (avail.x / img_size.x)
-                        .min(avail.y / img_size.y)
-                        .clamp(0.001, 20.0);
-                    let size = img_size * scale;
-                    let resp = ui
-                        .add(egui::Image::new(tex).fit_to_exact_size(size).sense(Sense::hover()));
-
-                    self.slice_readout[view] = "—".to_owned();
-                    if let Some(pos) = resp.hover_pos() {
-                        let rel = pos - resp.rect.min;
-                        let px = ((rel.x / resp.rect.width()) * img_size.x)
-                            .clamp(0.0, img_size.x - 1.0) as usize;
-                        let py = ((rel.y / resp.rect.height()) * img_size.y)
-                            .clamp(0.0, img_size.y - 1.0) as usize;
-                        let idx = self.slice_ix[view];
-                        let (x, y, z) = match view {
-                            0 => (px, py, idx),
-                            1 => (px, idx, py),
-                            _ => (idx, px, py),
-                        };
-                        let v = vol.data[[z, y, x]];
-                        self.slice_readout[view] = match &self.hyper {
-                            Some(set) => format!(
-                                "x={x}  y={y}  z={z}   value={v:.6}   ({})",
-                                set.range_label(self.tof_bin, self.tof_width)
-                            ),
-                            None => format!("x={x}  y={y}  z={z}   value={v:.6}"),
-                        };
-                    }
-                    ui.monospace(&self.slice_readout[view]);
+        // Two rows of two: the three slices and the 3-D view.
+        let sp = ui.spacing().item_spacing;
+        let cell = egui::vec2(
+            ((ui.available_width() - sp.x) / 2.0).max(80.0),
+            ((panel_h - sp.y) / 2.0).max(220.0),
+        );
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                for col in 0..2 {
+                    let view = row * 2 + col;
+                    ui.allocate_ui_with_layout(cell, egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.set_min_size(cell);
+                        if view < 3 {
+                            self.ui_slice_view(ui, vol, view, cell.y, &lut, seg);
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.strong("3-D volume");
+                            });
+                            let rect = ui.available_rect_before_wrap();
+                            self.ui_3d_rect(ui, rect, false);
+                        }
+                    });
                 }
-            }
+            });
+        }
+    }
+
+    /// One slice view — title, slider, image, readout — in a column
+    /// `avail_h` high.
+    fn ui_slice_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        vol: &Arc<Volume>,
+        view: usize,
+        avail_h: f32,
+        lut: &[[u8; 3]; 256],
+        seg: Option<segment::Selection>,
+    ) {
+        let n_per_view = [vol.nz(), vol.ny(), vol.nx()];
+        ui.vertical_centered(|ui| {
+            let title = RichText::new(SLICE_NAMES[view]).strong();
+            ui.label(if self.show_planes { title.color(PLANE_COLORS[view]) } else { title });
         });
+
+        let n = n_per_view[view].max(1);
+        self.slice_ix[view] = self.slice_ix[view].min(n - 1);
+        ui.add(
+            egui::Slider::new(&mut self.slice_ix[view], 0..=n - 1)
+                .text(format!("/ {}", n - 1)),
+        );
+
+        // Rebuild the texture if the slice, window or colormap changed.
+        let key = (
+            self.slice_ix[view],
+            self.wmin.to_bits(),
+            self.wmax.to_bits(),
+            self.cmap as u8,
+        );
+        if self.slice_key[view] != Some(key) {
+            let image = slice_color_image(vol, view, self.slice_ix[view], lut, self.wmin, self.wmax, seg);
+            self.slice_tex[view] = Some(ui.ctx().load_texture(
+                format!("slice_{view}"),
+                image,
+                TextureOptions::NEAREST,
+            ));
+            self.slice_key[view] = Some(key);
+        }
+
+        if let Some(tex) = &self.slice_tex[view] {
+            let img_size = tex.size_vec2();
+            // 30.0 keeps room for the readout line under the image.
+            let avail = egui::vec2(
+                ui.available_width(),
+                (avail_h - (ui.cursor().top() - ui.max_rect().top()) - ui.spacing().item_spacing.y - 30.0)
+                    .max(120.0),
+            );
+            let scale = (avail.x / img_size.x)
+                .min(avail.y / img_size.y)
+                .clamp(0.001, 20.0);
+            let size = img_size * scale;
+            let resp = ui
+                .add(egui::Image::new(tex).fit_to_exact_size(size).sense(Sense::hover()));
+
+            if self.show_planes {
+                // The frame of this slice and the lines of the other
+                // two, each in the color of its plane in the 3-D view.
+                let painter = ui.painter_at(resp.rect);
+                let r = resp.rect;
+                let (v, h) = match view {
+                    0 => (2, 1),
+                    1 => (2, 0),
+                    _ => (1, 0),
+                };
+                let frac = |o: usize| (self.slice_ix[o] as f32 + 0.5) / n_per_view[o].max(1) as f32;
+                painter.vline(
+                    r.left() + frac(v) * r.width(),
+                    r.y_range(),
+                    Stroke::new(1.0, PLANE_COLORS[v].gamma_multiply(0.85)),
+                );
+                painter.hline(
+                    r.x_range(),
+                    r.top() + frac(h) * r.height(),
+                    Stroke::new(1.0, PLANE_COLORS[h].gamma_multiply(0.85)),
+                );
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5, PLANE_COLORS[view]), egui::StrokeKind::Inside);
+            }
+
+            self.slice_readout[view] = "—".to_owned();
+            if let Some(pos) = resp.hover_pos() {
+                let rel = pos - resp.rect.min;
+                let px = ((rel.x / resp.rect.width()) * img_size.x)
+                    .clamp(0.0, img_size.x - 1.0) as usize;
+                let py = ((rel.y / resp.rect.height()) * img_size.y)
+                    .clamp(0.0, img_size.y - 1.0) as usize;
+                let idx = self.slice_ix[view];
+                let (x, y, z) = match view {
+                    0 => (px, py, idx),
+                    1 => (px, idx, py),
+                    _ => (idx, px, py),
+                };
+                let v = vol.data[[z, y, x]];
+                self.slice_readout[view] = match &self.hyper {
+                    Some(set) => format!(
+                        "x={x}  y={y}  z={z}   value={v:.6}   ({})",
+                        set.range_label(self.tof_bin, self.tof_width)
+                    ),
+                    None => format!("x={x}  y={y}  z={z}   value={v:.6}"),
+                };
+            }
+            ui.monospace(&self.slice_readout[view]);
+        }
     }
 
     // ----- top-level frames -------------------------------------------------

@@ -43,7 +43,15 @@ needed.
   - the volume is mean-pooled down to a configurable 3-D texture size
     (default ≤ 256³) so arbitrarily large volumes render smoothly
 - **Slices tab** — full-resolution axial (Z), coronal (Y) and sagittal (X)
-  slices with a slider each and a cursor value readout.
+  slices with a slider each and a cursor value readout. The 3-D view stays
+  next to them (fourth quadrant, same camera and mouse controls; the
+  "3-D view" checkbox goes back to three slices side by side).
+- **Slice planes** — where the three slices are in the volume: a translucent
+  plane per slice in the 3-D view of the Slices tab (axial Z blue, coronal Y green, sagittal
+  X red — the colors of the axes), the same color on the title and frame of
+  each slice, and in each slice the lines of the other two. "Show slice
+  planes" (top of the Slices tab) turns them all off. The 3-D volume tab
+  shows the volume alone.
 - **Rehydrated hyperspectral files** (`.h5`, NeCTAR's rehydration): the
   file holds the reconstructed volume of every subspace component of the
   dehydration (`component_volumes`, (components, z, y, x)) and the basis
