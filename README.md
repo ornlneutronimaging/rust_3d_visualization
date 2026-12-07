@@ -76,11 +76,15 @@ the mouse:
   it as a whole, turn the wheel to widen or narrow it around its center.
   A double-click clears it, to select a new one. The two ends can also be
   typed (or dragged) in the **from** / **to** boxes under the histogram;
-- the voxels in the range are colored — in the three slice views (the color
-  over the image, which shows through) and in the 3-D view, where the more
-  of the segment a ray crosses the more opaque it is. **3-D: segment alone**
-  draws only the segment, without the rest of the volume. The color is
-  chosen next to it;
+- only the voxels in the range are shown, with the colorscale of the
+  display: the others are hidden — the background color in the three slice
+  views, nothing in the 3-D view (transparent in every rendering mode);
+- **full colorscale over the range** makes the range selected the display
+  range: its low end is the bottom of the colorscale and its high end the
+  top, so the whole colorscale is spent on the segment (the min / max
+  sliders and the colorscale follow the range while it is resized).
+  Unticked — or the panel closed — the display range is back to what it
+  was;
 - the panel says how many voxels are in the range and what part of the
   volume that is (from the histogram);
 - **💾 Save the mask…** asks for a folder and creates
@@ -90,7 +94,7 @@ the mouse:
   the size and the exact number of voxels. The slices of the mask are as
   shown in the viewer (oriented as on load).
 
-Closing the panel hides the segment; the range is kept, also from one
+Closing the panel shows the whole volume again; the range is kept, also from one
 volume to the next (another TOF bin of a rehydrated file).
 
 ## Memory note

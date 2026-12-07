@@ -1,8 +1,9 @@
 //! Segmentation by a range of values: the histogram of the whole volume,
 //! on which a range is selected with the mouse. The voxels whose value is
-//! in the range are the segment: they are colored in the slices and in the
-//! 3-D view, counted, and saved as a mask (one 8-bit TIFF per slice, 255
-//! in the segment, 0 outside).
+//! in the range are the segment: they alone are shown, in the slices and in
+//! the 3-D view, with the colorscale of the display — the voxels outside
+//! the range are hidden. The segment is counted, and saved as a mask (one
+//! 8-bit TIFF per slice, 255 in the segment, 0 outside).
 //!
 //! The histogram is computed once per volume, on a background thread, over
 //! every voxel. The selection is kept from one volume to the next (another
@@ -85,15 +86,15 @@ impl Histogram {
     }
 }
 
-/// The range selected, and how it is shown.
+/// The range selected (both ends included): the voxels outside are hidden.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Selection {
     pub lo: f32,
     pub hi: f32,
-    pub color: [u8; 3],
-    /// 3-D view: draw the segment alone, without the rest of the volume.
-    pub only: bool,
 }
+
+/// The color of the selection on the histogram.
+const ACCENT: Color32 = Color32::from_rgb(255, 140, 40);
 
 /// What a drag on the histogram moves.
 #[derive(Clone, Copy)]
@@ -137,8 +138,9 @@ pub struct Segment {
     /// The panel is shown, and the segment with it.
     pub open: bool,
     range: Option<(f32, f32)>,
-    color: [u8; 3],
-    only: bool,
+    /// The colorscale spans the range selected, instead of the display
+    /// range of the whole volume.
+    stretch: bool,
     log_counts: bool,
     drag: Option<Drag>,
     /// The histogram and the volume it is of (its address: a new volume is
@@ -155,8 +157,7 @@ impl Default for Segment {
         Self {
             open: false,
             range: None,
-            color: [255, 80, 40],
-            only: false,
+            stretch: false,
             log_counts: true,
             drag: None,
             hist: None,
@@ -177,7 +178,14 @@ impl Segment {
     /// selected.
     pub fn selection(&self) -> Option<Selection> {
         let (lo, hi) = self.range.filter(|_| self.open)?;
-        Some(Selection { lo, hi, color: self.color, only: self.only })
+        Some(Selection { lo, hi })
+    }
+
+    /// The display range the segment asks for: the range selected, when the
+    /// colorscale is to span it (and it has a width).
+    pub fn colorscale_range(&self) -> Option<(f32, f32)> {
+        let s = self.selection().filter(|_| self.stretch)?;
+        (s.hi > s.lo).then_some((s.lo, s.hi))
     }
 
     /// Compute the histogram of `vol` when the one at hand is of another
@@ -237,7 +245,7 @@ impl Segment {
             ui.strong("Segmentation");
             ui.label(
                 RichText::new(
-                    "drag over the histogram to select the values of the segment — then drag an end \
+                    "drag over the histogram to select the values shown (the others are hidden) — then drag an end \
                      to resize it, its middle to move it, wheel to widen or narrow; double-click \
                      clears it",
                 )
@@ -262,7 +270,7 @@ impl Segment {
             }
             Some((_, hist)) => {
                 let (data_lo, data_hi) = (hist.lo, hist.hi);
-                if let Some(range) = histogram_plot(ui, hist, self.range, self.color, self.log_counts, stale, &mut self.drag) {
+                if let Some(range) = histogram_plot(ui, hist, self.range, self.log_counts, stale, &mut self.drag) {
                     self.range = range;
                     if self.drag.is_none() {
                         match range {
@@ -276,8 +284,8 @@ impl Segment {
         }
     }
 
-    /// The line under the histogram: the ends of the range, the color, how
-    /// much of the volume it is, the mask.
+    /// The line under the histogram: the ends of the range, how much of the
+    /// volume it is, the mask.
     fn controls(&mut self, ui: &mut egui::Ui, vol: &Arc<Volume>, start_dir: &Path, data: (f32, f32)) {
         ui.horizontal(|ui| {
             let Some((mut lo, mut hi)) = self.range else {
@@ -299,10 +307,13 @@ impl Segment {
                 logger::log(format!("Segmentation: range {lo} … {hi}"));
             }
             ui.separator();
-            ui.label("color");
-            ui.color_edit_button_srgb(&mut self.color);
-            ui.checkbox(&mut self.only, "3-D: segment alone")
-                .on_hover_text("In the 3-D view, draw only the voxels of the segment, without the rest of the volume");
+            if ui
+                .checkbox(&mut self.stretch, "full colorscale over the range")
+                .on_hover_text("The range selected becomes the display range: its low end is the bottom of the colorscale, its high end the top, so the whole colorscale is spent on the segment. Unticked, the display range is back to what it was.")
+                .changed()
+            {
+                logger::log(format!("Segmentation: full colorscale over the range {}", if self.stretch { "on" } else { "off" }));
+            }
             ui.separator();
             if let Some((_, hist)) = &self.hist {
                 let n = hist.count_in(lo, hi);
@@ -354,7 +365,6 @@ fn histogram_plot(
     ui: &mut egui::Ui,
     hist: &Histogram,
     range: Option<(f32, f32)>,
-    color: [u8; 3],
     log_counts: bool,
     stale: bool,
     drag: &mut Option<Drag>,
@@ -366,7 +376,7 @@ fn histogram_plot(
     }
     let painter = ui.painter_at(rect);
     let text_color = ui.visuals().text_color();
-    let seg = Color32::from_rgb(color[0], color[1], color[2]);
+    let seg = ACCENT;
     let x_of = |v: f32| plot.left() + (v - hist.lo) / (hist.hi - hist.lo) * plot.width();
     let v_of = |x: f32| (hist.lo + (x - plot.left()) / plot.width() * (hist.hi - hist.lo)).clamp(hist.lo, hist.hi);
 

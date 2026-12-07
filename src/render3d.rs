@@ -110,18 +110,9 @@ pub struct RenderParams {
     pub clip_min: [f32; 3],
     pub clip_max: [f32; 3],
     pub bg: [f32; 3],
-    /// The voxels to color: the segment selected on the histogram.
-    pub segment: Option<SegmentParams>,
-}
-
-/// A segment: the voxels with a value in `lo … hi`.
-#[derive(Clone, Copy)]
-pub struct SegmentParams {
-    pub lo: f32,
-    pub hi: f32,
-    pub color: [f32; 3],
-    /// Draw the segment alone, without the rest of the volume.
-    pub only: bool,
+    /// The segment selected on the histogram: only the voxels with a value
+    /// in this range (both ends included) are drawn.
+    pub segment: Option<(f32, f32)>,
 }
 
 impl Default for RenderParams {
@@ -358,16 +349,9 @@ impl GlObjects {
                 p.clip_max[2],
             );
             gl.uniform_3_f32(loc("u_bg").as_ref(), p.bg[0], p.bg[1], p.bg[2]);
-            // 0: no segment, 1: over the volume, 2: alone.
-            let seg = p.segment.unwrap_or(SegmentParams { lo: 0.0, hi: 0.0, color: [0.0; 3], only: false });
-            let seg_mode = match p.segment {
-                None => 0,
-                Some(s) if s.only => 2,
-                Some(_) => 1,
-            };
-            gl.uniform_1_i32(loc("u_seg").as_ref(), seg_mode);
-            gl.uniform_2_f32(loc("u_seg_range").as_ref(), seg.lo, seg.hi);
-            gl.uniform_3_f32(loc("u_seg_color").as_ref(), seg.color[0], seg.color[1], seg.color[2]);
+            let (seg_lo, seg_hi) = p.segment.unwrap_or((0.0, 0.0));
+            gl.uniform_1_i32(loc("u_seg").as_ref(), p.segment.is_some() as i32);
+            gl.uniform_2_f32(loc("u_seg_range").as_ref(), seg_lo, seg_hi);
 
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -416,45 +400,17 @@ uniform float u_density;
 uniform vec3  u_clip_min;
 uniform vec3  u_clip_max;
 uniform vec3  u_bg;
-uniform int   u_seg;       // 0 = no segment, 1 = over the volume, 2 = alone
+uniform int   u_seg;       // 1 = only the voxels of the segment are drawn
 uniform vec2  u_seg_range; // values of the segment (both ends included)
-uniform vec3  u_seg_color;
 
+// The value at p, normalized to the display range — or -1 for a voxel that
+// a segmentation hides (its value is outside the range selected).
 float sample_norm(vec3 p) {
     vec3 tc = p / (2.0 * u_half) + 0.5;
     float v = texture(u_volume, vec3(tc.x, 1.0 - tc.y, tc.z)).r;
+    if (u_seg == 1 && (isnan(v) || v < u_seg_range.x || v > u_seg_range.y)) return -1.0;
     if (isnan(v)) v = u_wmin;
     return clamp((v - u_wmin) / max(u_wmax - u_wmin, 1e-30), 0.0, 1.0);
-}
-
-// Whether the voxel at p is in the segment.
-float in_segment(vec3 p) {
-    vec3 tc = p / (2.0 * u_half) + 0.5;
-    float v = texture(u_volume, vec3(tc.x, 1.0 - tc.y, tc.z)).r;
-    return (!isnan(v) && v >= u_seg_range.x && v <= u_seg_range.y) ? 1.0 : 0.0;
-}
-
-// The segment over `base`: the more of it the ray crosses, the more opaque;
-// the further its first voxel, the darker — which gives it its relief.
-vec3 with_segment(vec3 base, vec3 ro, vec3 rd, float tn, float tf) {
-    float dt = (tf - tn) / float(u_steps);
-    float t = tn + 0.5 * dt;
-    float crossed = 0.0;
-    float first = -1.0;
-    for (int i = 0; i < u_steps; i++) {
-        if (in_segment(ro + rd * t) > 0.5) {
-            crossed += dt;
-            if (first < 0.0) first = t;
-        }
-        t += dt;
-    }
-    if (first < 0.0) return base;
-    // Alone, the segment is opaque as soon as it is a few voxels thick; over
-    // the volume it stays translucent, for the volume to show through.
-    float alpha = 1.0 - exp(-crossed * (u_seg == 2 ? 40.0 : 5.0));
-    float depth = clamp((first - tn) / max(tf - tn, 1e-6), 0.0, 1.0);
-    vec3 color = u_seg_color * (1.0 - 0.6 * depth);
-    return mix(base, color, alpha);
 }
 
 void main() {
@@ -482,45 +438,48 @@ void main() {
         return;
     }
 
-    if (u_seg == 2) {
-        frag_color = vec4(with_segment(u_bg, ro, rd, tn, tf), 1.0);
-        return;
-    }
-
     float dt = (tf - tn) / float(u_steps);
     float t = tn + 0.5 * dt;
 
     if (u_mode == 0) {
-        float m = 0.0;
+        // The hidden voxels (-1) never are the maximum; a ray that crosses
+        // none but them shows the background.
+        float m = -1.0;
         for (int i = 0; i < u_steps; i++) {
             m = max(m, sample_norm(ro + rd * t));
             t += dt;
         }
-        frag_color = vec4(texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
+        frag_color = vec4(m < 0.0 ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
     } else if (u_mode == 1) {
         vec3 acc = vec3(0.0);
         float aacc = 0.0;
         for (int i = 0; i < u_steps; i++) {
             float v = sample_norm(ro + rd * t);
-            float a = 1.0 - exp(-v * u_density * dt);
+            t += dt;
+            // A hidden voxel is transparent.
+            if (v < 0.0) continue;
+            // With a segmentation every voxel shown has some opacity, even
+            // at the bottom of the display range: it is part of the segment.
+            float a = 1.0 - exp(-(u_seg == 1 ? max(v, 0.15) : v) * u_density * dt);
             vec3 c = texture(u_cmap, vec2(v, 0.5)).rgb;
             acc += (1.0 - aacc) * a * c;
             aacc += (1.0 - aacc) * a;
             if (aacc > 0.995) break;
-            t += dt;
         }
         frag_color = vec4(acc + (1.0 - aacc) * u_bg, 1.0);
     } else {
         float s = 0.0;
+        bool any = false;
         for (int i = 0; i < u_steps; i++) {
-            s += sample_norm(ro + rd * t);
+            float v = sample_norm(ro + rd * t);
+            if (v >= 0.0) {
+                s += v;
+                any = true;
+            }
             t += dt;
         }
         float m = clamp(s / float(u_steps) * u_density * 0.25, 0.0, 1.0);
-        frag_color = vec4(texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
-    }
-    if (u_seg == 1) {
-        frag_color = vec4(with_segment(frag_color.rgb, ro, rd, tn, tf), 1.0);
+        frag_color = vec4((u_seg == 1 && !any) ? u_bg : texture(u_cmap, vec2(m, 0.5)).rgb, 1.0);
     }
 }
 "#;

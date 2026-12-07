@@ -102,6 +102,9 @@ pub struct ViewerApp {
 
     /// Segmentation by a range of values (see `segment.rs`).
     segment: Segment,
+    /// The display range to go back to, while the colorscale spans the
+    /// range of the segment.
+    window_before_segment: Option<(f32, f32)>,
 }
 
 fn initial_rotation() -> Mat3 {
@@ -146,6 +149,7 @@ impl ViewerApp {
             tex_res: 256,
             tex_dims: None,
             segment: Segment::default(),
+            window_before_segment: None,
         }
     }
 
@@ -403,6 +407,8 @@ impl ViewerApp {
 
     fn apply_volume(&mut self, vol: Volume, ctx: &egui::Context) {
         let vol = Arc::new(vol);
+        // A new volume, a new display range to go back to.
+        self.window_before_segment = None;
         self.wmin = vol.p_low;
         self.wmax = vol.p_high;
         if self.wmax <= self.wmin {
@@ -573,6 +579,28 @@ impl ViewerApp {
                 path.display()
             );
             logger::error(&self.status);
+        }
+    }
+
+    /// "Full colorscale over the range" of the segmentation: while it is on,
+    /// the display range is the range selected — the min / max sliders and
+    /// the colorscale show it, and follow it. Off again (or the panel
+    /// closed), the display range is back to what it was.
+    fn follow_segment_colorscale(&mut self) {
+        match (self.segment.colorscale_range(), self.window_before_segment) {
+            (Some((lo, hi)), before) => {
+                if before.is_none() {
+                    self.window_before_segment = Some((self.wmin, self.wmax));
+                }
+                self.wmin = lo;
+                self.wmax = hi;
+            }
+            (None, Some((lo, hi))) => {
+                self.wmin = lo;
+                self.wmax = hi;
+                self.window_before_segment = None;
+            }
+            (None, None) => {}
         }
     }
 
@@ -887,12 +915,7 @@ impl ViewerApp {
                 density: self.density,
                 clip_min: self.clip_min,
                 clip_max: self.clip_max,
-                segment: self.segment.selection().map(|s| render3d::SegmentParams {
-                    lo: s.lo,
-                    hi: s.hi,
-                    color: s.color.map(|c| c as f32 / 255.0),
-                    only: s.only,
-                }),
+                segment: self.segment.selection().map(|s| (s.lo, s.hi)),
                 ..Default::default()
             };
         }
@@ -1155,6 +1178,10 @@ fn egui_glow_callback(
     }
 }
 
+/// The color of the voxels a segmentation hides in the slices: the
+/// background of the 3-D view.
+const HIDDEN: [u8; 3] = [20, 20, 23];
+
 /// Extract one orthogonal slice and colorize it with the LUT.
 /// view 0: axial (w=nx, h=ny), 1: coronal (w=nx, h=nz), 2: sagittal (w=ny, h=nz).
 fn slice_color_image(
@@ -1182,17 +1209,12 @@ fn slice_color_image(
         } else {
             0
         };
-        let mut color = lut[bin];
-        // The voxels of the segment: its color over the image, which still
-        // shows through.
-        if let Some(s) = seg
-            && v >= s.lo
-            && v <= s.hi
-        {
-            for (c, k) in color.iter_mut().zip(s.color) {
-                *c = ((*c as u16 + 3 * k as u16) / 4) as u8;
-            }
-        }
+        // A segment: the voxels outside its range are hidden (the
+        // background of the 3-D view); the others keep the colorscale.
+        let color = match seg {
+            Some(s) if !(v >= s.lo && v <= s.hi) => HIDDEN,
+            _ => lut[bin],
+        };
         rgb[i * 3..i * 3 + 3].copy_from_slice(&color);
     };
 
@@ -1232,6 +1254,7 @@ impl eframe::App for ViewerApp {
         self.poll_tof_volume(&ctx);
         self.poll_downsample();
         self.handle_drag_and_drop(&ctx);
+        self.follow_segment_colorscale();
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1250,7 +1273,7 @@ impl eframe::App for ViewerApp {
                     ui.separator();
                     if ui
                         .selectable_label(self.segment.open, "✂ Segmentation")
-                        .on_hover_text("Segment the volume by a range of values, selected on its histogram: the voxels in the range are colored in the slices and in the 3-D view, and can be saved as a mask")
+                        .on_hover_text("Segment the volume by a range of values, selected on its histogram: only the voxels in the range are shown, in the slices and in the 3-D view (same colorscale), and they can be saved as a mask")
                         .clicked()
                     {
                         self.segment.open = !self.segment.open;
