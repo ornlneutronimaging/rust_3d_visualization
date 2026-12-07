@@ -1,11 +1,13 @@
 //! The viewer application: folder loading with progress, orthogonal slice
 //! views (axial / coronal / sagittal) and an interactive 3-D rendering tab.
 
+use crate::colorbar::{self, ContrastEdit};
 use crate::colormap::Colormap;
 use crate::hyper::{self, HyperSet};
 use crate::loader::{self, Detector, Selection};
 use crate::logger;
 use crate::render3d::{self, Mat3, RenderMode, RendererState};
+use crate::segment::{self, Segment};
 use crate::volume::{TextureData, Volume};
 use anyhow::Result;
 use egui::{Color32, RichText, Sense, Stroke, TextureHandle, TextureOptions};
@@ -71,6 +73,8 @@ pub struct ViewerApp {
     cmap: Colormap,
     wmin: f32,
     wmax: f32,
+    /// Gradient of the colorscale and the colormap it was built for.
+    cbar_tex: Option<(Colormap, TextureHandle)>,
 
     tab: Tab,
 
@@ -79,6 +83,8 @@ pub struct ViewerApp {
     slice_ix: [usize; 3],
     slice_tex: [Option<TextureHandle>; 3],
     slice_key: [Option<(usize, u32, u32, u8)>; 3],
+    /// The segment the slice textures were built with.
+    slice_seg: Option<segment::Selection>,
     slice_readout: [String; 3],
 
     // 3-D view.
@@ -93,6 +99,9 @@ pub struct ViewerApp {
     clip_max: [f32; 3],
     tex_res: usize,
     tex_dims: Option<[usize; 3]>,
+
+    /// Segmentation by a range of values (see `segment.rs`).
+    segment: Segment,
 }
 
 fn initial_rotation() -> Mat3 {
@@ -118,10 +127,12 @@ impl ViewerApp {
             cmap: Colormap::Gray,
             wmin: 0.0,
             wmax: 1.0,
+            cbar_tex: None,
             tab: Tab::View3D,
             slice_ix: [0; 3],
             slice_tex: [None, None, None],
             slice_key: [None; 3],
+            slice_seg: None,
             slice_readout: std::array::from_fn(|_| String::new()),
             renderer: RendererState::new(),
             rot: initial_rotation(),
@@ -134,6 +145,7 @@ impl ViewerApp {
             clip_max: [1.0; 3],
             tex_res: 256,
             tex_dims: None,
+            segment: Segment::default(),
         }
     }
 
@@ -454,13 +466,30 @@ impl ViewerApp {
         }
     }
 
-    fn browse(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Select a folder of reconstructed TIFF slices");
-        if let Some(vol) = &self.volume {
-            if let Some(parent) = vol.folder.parent() {
-                dialog = dialog.set_directory(parent);
-            }
+    /// Where the folder / file browsers open, as in the Neutron Image
+    /// Viewer: always in a folder, never on the "Recent" page of the dialog
+    /// (which lists no folder and starts in its search box). Next to the
+    /// volume that is loaded, or that was asked for last; before any, in the
+    /// data folder of the instrument of this machine.
+    fn browser_start_dir(&self) -> PathBuf {
+        let loaded = self.volume.as_ref().map(|vol| vol.folder.as_path());
+        if let Some(parent) = loaded.or(self.last_path.as_deref()).and_then(|p| p.parent()).filter(|p| p.is_dir()) {
+            return parent.to_path_buf();
         }
+        let host = logger::hostname().to_lowercase();
+        let roots = if host.contains("mars") || host.contains("cg1d") { ["/HFIR/CG1D", "/SNS/VENUS"] } else { ["/SNS/VENUS", "/HFIR/CG1D"] };
+        roots
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    fn browse(&mut self, ctx: &egui::Context) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Select a folder of reconstructed TIFF slices")
+            .set_directory(self.browser_start_dir());
         match dialog.pick_folder() {
             Some(dir) => {
                 logger::log(format!("Browse folder: picked {}", dir.display()));
@@ -471,14 +500,10 @@ impl ViewerApp {
     }
 
     fn browse_file(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new()
+        let dialog = rfd::FileDialog::new()
             .set_title("Select a multi-page TIFF file")
-            .add_filter("TIFF", loader::SUPPORTED_EXTENSIONS);
-        if let Some(vol) = &self.volume {
-            if let Some(parent) = vol.folder.parent() {
-                dialog = dialog.set_directory(parent);
-            }
-        }
+            .add_filter("TIFF", loader::SUPPORTED_EXTENSIONS)
+            .set_directory(self.browser_start_dir());
         match dialog.pick_file() {
             Some(file) => {
                 logger::log(format!("Open TIFF file: picked {}", file.display()));
@@ -489,14 +514,10 @@ impl ViewerApp {
     }
 
     fn browse_hyper(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new()
+        let dialog = rfd::FileDialog::new()
             .set_title("Select a rehydrated hyperspectral file (NeCTAR)")
-            .add_filter("HDF5", hyper::EXTENSIONS);
-        if let Some(vol) = &self.volume {
-            if let Some(parent) = vol.folder.parent() {
-                dialog = dialog.set_directory(parent);
-            }
-        }
+            .add_filter("HDF5", hyper::EXTENSIONS)
+            .set_directory(self.browser_start_dir());
         match dialog.pick_file() {
             Some(file) => {
                 logger::log(format!("Open rehydrated file: picked {}", file.display()));
@@ -772,6 +793,48 @@ impl ViewerApp {
         }
     }
 
+    // ----- colorscale -------------------------------------------------------
+
+    /// The colorscale right of the views, shared by the 3-D rendering and
+    /// the slices; the display range is edited directly on it.
+    fn ui_colorbar(&mut self, ui: &mut egui::Ui) {
+        let Some(vol) = self.volume.clone() else { return };
+        if self.cbar_tex.as_ref().map(|(c, _)| *c) != Some(self.cmap) {
+            let tex = ui.ctx().load_texture(
+                "colorbar",
+                colorbar::gradient_image(&self.cmap.lut()),
+                TextureOptions::LINEAR,
+            );
+            self.cbar_tex = Some((self.cmap, tex));
+        }
+        let Some((_, tex)) = &self.cbar_tex else { return };
+        // The edits stay inside the data — and the current range, which can
+        // lie outside the volume of another TOF bin.
+        let data = (vol.vmin.min(self.wmin), vol.vmax.max(self.wmax));
+        let (edit, released) = colorbar::show(ui, tex, self.wmin, self.wmax, data);
+        match edit {
+            Some(ContrastEdit::Set(lo, hi)) => {
+                self.wmin = lo;
+                self.wmax = hi;
+            }
+            Some(ContrastEdit::Auto) => {
+                self.wmin = vol.p_low;
+                self.wmax = vol.p_high.max(vol.p_low + 1e-30);
+                logger::log(format!(
+                    "Colorscale double-click, auto contrast: display range {:.6} … {:.6}",
+                    self.wmin, self.wmax
+                ));
+            }
+            None => {}
+        }
+        if released {
+            logger::log(format!(
+                "Colorscale drag: display range {:.6} … {:.6}",
+                self.wmin, self.wmax
+            ));
+        }
+    }
+
     // ----- 3-D tab ----------------------------------------------------------
 
     fn ui_3d(&mut self, ui: &mut egui::Ui) {
@@ -824,6 +887,12 @@ impl ViewerApp {
                 density: self.density,
                 clip_min: self.clip_min,
                 clip_max: self.clip_max,
+                segment: self.segment.selection().map(|s| render3d::SegmentParams {
+                    lo: s.lo,
+                    hi: s.hi,
+                    color: s.color.map(|c| c as f32 / 255.0),
+                    only: s.only,
+                }),
                 ..Default::default()
             };
         }
@@ -908,6 +977,12 @@ impl ViewerApp {
     fn ui_slices_content(&mut self, ui: &mut egui::Ui, vol: &Arc<Volume>, panel_h: f32) {
         let n_per_view = [vol.nz(), vol.ny(), vol.nx()];
         let lut = self.cmap.lut();
+        // The segment is part of the slice images: rebuild them with it.
+        let seg = self.segment.selection();
+        if seg != self.slice_seg {
+            self.slice_seg = seg;
+            self.slice_key = [None; 3];
+        }
 
         ui.columns(3, |cols| {
             for view in 0..3 {
@@ -931,7 +1006,7 @@ impl ViewerApp {
                     self.cmap as u8,
                 );
                 if self.slice_key[view] != Some(key) {
-                    let image = slice_color_image(&vol, view, self.slice_ix[view], &lut, self.wmin, self.wmax);
+                    let image = slice_color_image(&vol, view, self.slice_ix[view], &lut, self.wmin, self.wmax, seg);
                     self.slice_tex[view] = Some(ui.ctx().load_texture(
                         format!("slice_{view}"),
                         image,
@@ -1089,6 +1164,7 @@ fn slice_color_image(
     lut: &[[u8; 3]; 256],
     wmin: f32,
     wmax: f32,
+    seg: Option<segment::Selection>,
 ) -> egui::ColorImage {
     let (nz, ny, nx) = vol.data.dim();
     let (w, h) = match view {
@@ -1106,7 +1182,18 @@ fn slice_color_image(
         } else {
             0
         };
-        rgb[i * 3..i * 3 + 3].copy_from_slice(&lut[bin]);
+        let mut color = lut[bin];
+        // The voxels of the segment: its color over the image, which still
+        // shows through.
+        if let Some(s) = seg
+            && v >= s.lo
+            && v <= s.hi
+        {
+            for (c, k) in color.iter_mut().zip(s.color) {
+                *c = ((*c as u16 + 3 * k as u16) / 4) as u8;
+            }
+        }
+        rgb[i * 3..i * 3 + 3].copy_from_slice(&color);
     };
 
     match view {
@@ -1160,6 +1247,15 @@ impl eframe::App for ViewerApp {
                             Tab::Slices => "Tab: Slices",
                         });
                     }
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.segment.open, "✂ Segmentation")
+                        .on_hover_text("Segment the volume by a range of values, selected on its histogram: the voxels in the range are colored in the slices and in the 3-D view, and can be saved as a mask")
+                        .clicked()
+                    {
+                        self.segment.open = !self.segment.open;
+                        logger::log(if self.segment.open { "Segmentation panel opened" } else { "Segmentation panel closed" });
+                    }
                 }
                 ui.separator();
                 crate::theme::toggle_button(ui);
@@ -1180,6 +1276,25 @@ impl eframe::App for ViewerApp {
                         self.ui_controls(ui, &ctx);
                     });
                 });
+        }
+
+        if self.volume.is_some() && self.loading.is_none() {
+            egui::Panel::right("colorscale")
+                .resizable(false)
+                // 16.0: the panel's inner margins.
+                .exact_size(colorbar::BAR_W + colorbar::TEXT_W + 16.0)
+                .show(ui, |ui| self.ui_colorbar(ui));
+        }
+
+        if self.segment.open
+            && self.loading.is_none()
+            && let Some(vol) = self.volume.clone()
+        {
+            let start_dir = self.browser_start_dir();
+            egui::Panel::bottom("segmentation")
+                .resizable(false)
+                .exact_size(segment::PANEL_H)
+                .show(ui, |ui| self.segment.ui(ui, &vol, &start_dir));
         }
 
         egui::CentralPanel::default().show(ui, |ui| {

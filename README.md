@@ -58,6 +58,40 @@ needed.
   are shown as reconstructed).
 - Shared display settings: colormap (Gray, Viridis, Inferno, …, Jet) and
   min/max display range with auto-contrast (0.5–99.5 percentiles).
+- Colorscale right of the views (3-D and slices), which also edits the
+  display range, as in the Neutron Image Viewer: drag its top end to set
+  the maximum, its bottom end the minimum, its middle to shift both; the
+  wheel widens or narrows the range; a double-click is auto-contrast.
+
+## Segmentation
+
+**✂ Segmentation** (top bar) opens a panel under the views with the
+histogram of the whole volume (512 bins, every voxel, log counts by
+default). The segment is a range of values, selected on the histogram with
+the mouse:
+
+- drag over the histogram to select a range. Once there is one it is
+  resized, not started again: drag an end (each has a handle) — or anywhere
+  outside the range, the nearest end comes along —, drag its middle to move
+  it as a whole, turn the wheel to widen or narrow it around its center.
+  A double-click clears it, to select a new one. The two ends can also be
+  typed (or dragged) in the **from** / **to** boxes under the histogram;
+- the voxels in the range are colored — in the three slice views (the color
+  over the image, which shows through) and in the 3-D view, where the more
+  of the segment a ray crosses the more opaque it is. **3-D: segment alone**
+  draws only the segment, without the rest of the volume. The color is
+  chosen next to it;
+- the panel says how many voxels are in the range and what part of the
+  volume that is (from the histogram);
+- **💾 Save the mask…** asks for a folder and creates
+  `<volume>_segmentation_mask` in it (`_2`, `_3`… when it exists: nothing is
+  written over): one 8-bit TIFF per slice, `mask_0000.tiff`…, 255 in the
+  segment and 0 outside, and `segmentation.txt` with the source, the range,
+  the size and the exact number of voxels. The slices of the mask are as
+  shown in the viewer (oriented as on load).
+
+Closing the panel hides the segment; the range is kept, also from one
+volume to the next (another TOF bin of a rehydrated file).
 
 ## Memory note
 
@@ -78,6 +112,6 @@ with a warning on stderr.
 ## Development
 
 ```bash
-cargo test           # unit tests (loader, downsampling, statistics)
+cargo test           # unit tests (loader, downsampling, statistics, segmentation)
 cargo build --release
 ```
