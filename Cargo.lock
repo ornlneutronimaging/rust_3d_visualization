@@ -3542,6 +3542,7 @@ dependencies = [
  "eframe",
  "egui",
  "hdf5-metno",
+ "image",
  "ndarray 0.16.1",
  "ndarray 0.17.2",
  "rayon",

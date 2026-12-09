@@ -97,6 +97,8 @@ pub struct ViewerApp {
     slice_readout: [String; 3],
     /// Slices tab: the 3-D view next to the three slices.
     show_locator: bool,
+    /// The imaging logo of the top bar (decoded on the first frame).
+    logo: Option<TextureHandle>,
     /// The planes of the three slices in the 3-D view of the Slices tab,
     /// and their lines in the slice views.
     show_planes: bool,
@@ -152,6 +154,7 @@ impl ViewerApp {
             slice_seg: None,
             slice_readout: std::array::from_fn(|_| String::new()),
             show_locator: true,
+            logo: None,
             show_planes: true,
             renderer: RendererState::new(),
             rot: initial_rotation(),
@@ -1052,6 +1055,7 @@ impl ViewerApp {
                 logger::log(format!("Slices tab, 3-D view: {}", if self.show_locator { "shown" } else { "hidden" }));
             }
             self.planes_checkbox(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| orientation_helper(ui));
         });
         let panel_h = ui.available_height();
         egui::ScrollArea::vertical()
@@ -1313,6 +1317,46 @@ fn egui_glow_callback(
 const HIDDEN: [u8; 3] = [20, 20, 23];
 
 /// Extract one orthogonal slice and colorize it with the LUT.
+/// A small cube with the three slice planes through its center, each in the
+/// color of its view, to tell axial (Z), coronal (Y) and sagittal (X) apart.
+fn orientation_helper(ui: &mut egui::Ui) {
+    let size = egui::vec2(120.0, 84.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.on_hover_text(
+        "Axial: the plane of fixed Z (looking along the rotation axis)\n\
+         Coronal: the plane of fixed Y\n\
+         Sagittal: the plane of fixed X",
+    );
+    let painter = ui.painter_at(rect);
+    let s = 44.0;
+    let c = rect.center();
+    // Isometric projection of (x, y, z) in -0.5..0.5: X to the lower right, Y to the lower left, Z up.
+    let p = |x: f32, y: f32, z: f32| c + egui::vec2((x - y) * 0.866 * s, (x + y) * 0.5 * s - z * s * 0.95);
+    let edge = ui.visuals().weak_text_color().gamma_multiply(0.6);
+    let h = 0.5;
+    let corner = |i: usize| p(if i & 1 == 0 { -h } else { h }, if i & 2 == 0 { -h } else { h }, if i & 4 == 0 { -h } else { h });
+    for i in 0..8usize {
+        for bit in [1usize, 2, 4] {
+            if i & bit == 0 {
+                painter.line_segment([corner(i), corner(i | bit)], Stroke::new(1.0, edge));
+            }
+        }
+    }
+    // Axial (Z), coronal (Y), sagittal (X): the plane through the center.
+    let quads = [
+        [p(-h, -h, 0.0), p(h, -h, 0.0), p(h, h, 0.0), p(-h, h, 0.0)],
+        [p(-h, 0.0, -h), p(h, 0.0, -h), p(h, 0.0, h), p(-h, 0.0, h)],
+        [p(0.0, -h, -h), p(0.0, h, -h), p(0.0, h, h), p(0.0, -h, h)],
+    ];
+    for (v, q) in quads.iter().enumerate() {
+        painter.add(egui::Shape::convex_polygon(q.to_vec(), PLANE_COLORS[v].gamma_multiply(0.35), Stroke::new(1.5, PLANE_COLORS[v])));
+    }
+    let font = egui::FontId::proportional(11.0);
+    painter.text(rect.left_top() + egui::vec2(2.0, 0.0), egui::Align2::LEFT_TOP, "Axial", font.clone(), PLANE_COLORS[0]);
+    painter.text(rect.left_top() + egui::vec2(2.0, 13.0), egui::Align2::LEFT_TOP, "Coronal", font.clone(), PLANE_COLORS[1]);
+    painter.text(rect.left_top() + egui::vec2(2.0, 26.0), egui::Align2::LEFT_TOP, "Sagittal", font, PLANE_COLORS[2]);
+}
+
 /// view 0: axial (w=nx, h=ny), 1: coronal (w=nx, h=nz), 2: sagittal (w=ny, h=nz).
 fn slice_color_image(
     vol: &Volume,
@@ -1388,6 +1432,16 @@ impl eframe::App for ViewerApp {
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if self.logo.is_none() {
+                    self.logo = image::load_from_memory(include_bytes!("../assets/imaging_logo.png")).ok().map(|img| {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        ui.ctx().load_texture("imaging_logo", egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), TextureOptions::LINEAR)
+                    });
+                }
+                if let Some(logo) = &self.logo {
+                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
+                }
                 ui.heading("VENUS 3-D Volume Viewer");
                 if self.volume.is_some() {
                     ui.separator();
